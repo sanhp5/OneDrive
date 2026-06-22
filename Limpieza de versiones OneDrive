@@ -1,0 +1,208 @@
+$params = @{
+    Url         = "https://tenant-my.sharepoint.com/personal/correo_com"
+    ClientId    = "clientId"
+    Tenant      = "tenant.onmicrosoft.com"
+    Interactive = $true
+}
+
+Connect-PnPOnline @params
+
+$libraryName = "Documents"
+
+# Configuración
+$versionsToKeep = 10
+$deleteVersionsOlderThanDays = 180
+$whatIfMode = $true   # Cambiar a $false cuando ya estés segura
+
+$cutoffDate = (Get-Date).AddDays(-$deleteVersionsOlderThanDays)
+
+$logPath = ".\OneDriveVersionCleanup_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
+$csvPath = ".\OneDriveVersionCleanup_Report_$(Get-Date -Format 'yyyyMMdd_HHmmss').csv"
+
+$excludePaths = @(
+    "/Legal/",
+    "/Contratos/",
+    "/Finanzas/",
+    "/RH/"
+)
+
+$report = @()
+$totalFilesProcessed = 0
+$totalVersionsDetected = 0
+$totalVersionsDeleted = 0
+$totalVersionsSkipped = 0
+$totalErrors = 0
+
+function Log($msg) {
+    $line = "$(Get-Date -Format 's') | $msg"
+    $line | Tee-Object -FilePath $logPath -Append
+}
+
+function IsExcludedPath($fileRef) {
+    foreach ($path in $excludePaths) {
+        if ($fileRef -like "*$path*") {
+            return $true
+        }
+    }
+    return $false
+}
+
+Log "Iniciando limpieza en librería: $libraryName"
+Log "Modo simulación: $whatIfMode"
+Log "Versiones a conservar: $versionsToKeep"
+Log "Eliminar versiones anteriores a: $cutoffDate"
+
+$list = Get-PnPList -Identity $libraryName
+
+Log "ItemCount aproximado en librería: $($list.ItemCount)"
+
+$counter = 0
+
+$items = Get-PnPListItem -List $libraryName -PageSize 500 `
+    -Fields FileRef,FileLeafRef `
+    -ScriptBlock {
+        param($batch)
+        $script:counter += $batch.Count
+        Write-Progress -Activity "Leyendo archivos" -Status "Procesados: $script:counter" -PercentComplete 0
+    } | Where-Object { $_.FileSystemObjectType -eq "File" }
+
+Log "Archivos encontrados: $($items.Count)"
+
+foreach ($item in $items) {
+
+    $fileRef = $item.FieldValues.FileRef
+    $fileName = $item.FieldValues.FileLeafRef
+    $totalFilesProcessed++
+
+    try {
+        if (IsExcludedPath $fileRef) {
+            Log "OMITIDO por ruta excluida: $fileRef"
+
+            $report += [PSCustomObject]@{
+                FileName = $fileName
+                FileUrl = $fileRef
+                VersionId = ""
+                VersionCreated = ""
+                Action = "Omitido por ruta excluida"
+                Error = ""
+            }
+
+            continue
+        }
+
+        Log "Archivo: $fileRef"
+
+        $versions = Get-PnPFileVersion -Url $fileRef
+
+        if (-not $versions -or $versions.Count -eq 0) {
+            Log "  Sin versiones adicionales."
+
+            $report += [PSCustomObject]@{
+                FileName = $fileName
+                FileUrl = $fileRef
+                VersionId = ""
+                VersionCreated = ""
+                Action = "Sin versiones adicionales"
+                Error = ""
+            }
+
+            continue
+        }
+
+        $totalVersionsDetected += $versions.Count
+
+        $sorted = $versions | Sort-Object Created -Descending
+
+        # Se conservan las últimas N versiones.
+        # De las restantes, solo se eliminan las que sean más antiguas al corte.
+        $candidateVersions = $sorted | Select-Object -Skip $versionsToKeep
+
+        foreach ($v in $candidateVersions) {
+
+            if ($v.Created -lt $cutoffDate) {
+
+                if ($whatIfMode) {
+                    Log "  SIMULACIÓN: se eliminaría versión Id=$($v.Id), Fecha=$($v.Created)"
+
+                    $report += [PSCustomObject]@{
+                        FileName = $fileName
+                        FileUrl = $fileRef
+                        VersionId = $v.Id
+                        VersionCreated = $v.Created
+                        Action = "Simulación - Se eliminaría"
+                        Error = ""
+                    }
+                }
+                else {
+                    try {
+                        Remove-PnPFileVersion -Url $fileRef -Id $v.Id -Force
+                        $totalVersionsDeleted++
+
+                        Log "  OK eliminado versión Id=$($v.Id), Fecha=$($v.Created)"
+
+                        $report += [PSCustomObject]@{
+                            FileName = $fileName
+                            FileUrl = $fileRef
+                            VersionId = $v.Id
+                            VersionCreated = $v.Created
+                            Action = "Eliminado"
+                            Error = ""
+                        }
+                    }
+                    catch {
+                        $totalErrors++
+
+                        Log "  ERROR eliminando versión Id=$($v.Id) -> $($_.Exception.Message)"
+
+                        $report += [PSCustomObject]@{
+                            FileName = $fileName
+                            FileUrl = $fileRef
+                            VersionId = $v.Id
+                            VersionCreated = $v.Created
+                            Action = "Error al eliminar"
+                            Error = $_.Exception.Message
+                        }
+                    }
+                }
+            }
+            else {
+                $totalVersionsSkipped++
+
+                Log "  OMITIDA versión reciente Id=$($v.Id), Fecha=$($v.Created)"
+
+                $report += [PSCustomObject]@{
+                    FileName = $fileName
+                    FileUrl = $fileRef
+                    VersionId = $v.Id
+                    VersionCreated = $v.Created
+                    Action = "Omitida por antigüedad"
+                    Error = ""
+                }
+            }
+        }
+    }
+    catch {
+        $totalErrors++
+
+        Log "ERROR en archivo $fileRef -> $($_.Exception.Message)"
+
+        $report += [PSCustomObject]@{
+            FileName = $fileName
+            FileUrl = $fileRef
+            VersionId = ""
+            VersionCreated = ""
+            Action = "Error general"
+            Error = $_.Exception.Message
+        }
+    }
+}
+
+$report | Export-Csv -Path $csvPath -NoTypeInformation -Encoding UTF8
+
+Log "Proceso finalizado."
+Log "Archivos procesados: $totalFilesProcessed"
+Log "Versiones detectadas: $totalVersionsDetected"
+Log "Versiones eliminadas: $totalVersionsDeleted"
+Log "Versiones omitidas: $totalVersionsSkipped"
+Log "Errores: $totalErrors"
+Log "Reporte CSV: $csvPath"
